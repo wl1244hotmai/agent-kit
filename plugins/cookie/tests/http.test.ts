@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import dns from 'node:dns';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
-import { Readable } from 'node:stream';
+import { addAbortSignal, PassThrough, Readable } from 'node:stream';
 import test, { type TestContext } from 'node:test';
 import { fetchOnce, isPublicAddress } from '../src/engines/http.js';
+import { network } from '../src/runtime/network.js';
+import { AccessError, policy } from '../src/runtime/policy.js';
 
 const url = new URL('http://site.invalid/path?secret=hidden');
 const signal = new AbortController().signal;
@@ -86,4 +88,65 @@ test('transport errors do not disclose URLs or tokens', async (t) => {
     return req;
   });
   await assert.rejects(fetchOnce(url, signal), { message: 'HTTP request failed' });
+});
+
+test('the shared byte limit aborts concurrent streams before any response completes', async (t) => {
+  const streams: PassThrough[] = [];
+  t.mock.method(http, 'get', (_url: URL, opts: http.RequestOptions, cb: (res: Readable) => void) => {
+    const res = Object.assign(new PassThrough(), { headers: {}, statusCode: 200 });
+    streams.push(res);
+    cb(addAbortSignal(opts.signal!, res));
+    return new EventEmitter();
+  });
+  const net = network(url.origin, policy({}));
+  const pending = Array.from({ length: 5 }, () => assert.rejects(net.request(url),
+    (error: unknown) => error instanceof AccessError && error.message === 'BYTE_LIMIT'));
+  const mib = Buffer.alloc(1024 * 1024);
+  for (const stream of streams) stream.write(mib);
+  for (const stream of streams.slice(0, 3)) stream.write(mib);
+  assert.equal(net.signal.aborted, false);
+  streams[4]!.write(Buffer.from('x'));
+  assert.equal(net.signal.aborted, true);
+  assert.ok(streams.every(stream => stream.destroyed));
+  await Promise.all(pending);
+});
+
+test('buffered and streamed transports share one budget without double charging', async () => {
+  const body = Buffer.alloc(2 * 1024 * 1024);
+  let calls = 0;
+  const net = network(url.origin, policy({}), async (_url, _signal, charge) => {
+    if (++calls % 2 === 0) charge?.(body.length);
+    return { body, status: 200, headers: {} };
+  });
+  for (let i = 0; i < 4; i++) await net.request(url);
+  await assert.rejects(net.request(url), /BYTE_LIMIT/);
+  await assert.rejects(net.request(url), /BYTE_LIMIT/);
+  assert.equal(calls, 5);
+});
+
+test('closing or denying an operation cancels pending work and prevents new requests', async () => {
+  for (const reason of ['close', 'destination', 'site']) {
+    let calls = 0;
+    const net = network(url.origin, policy({}), async (_url, signal) => {
+      if (++calls === 1) {
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        throw new Error('socket closed');
+      }
+      return { body: Buffer.alloc(0), status: 403, headers: {} };
+    });
+    const pending = net.request(url);
+    if (reason === 'close') {
+      net.close();
+      net.close();
+    } else if (reason === 'destination') {
+      assert.throws(() => net.check(new URL('https://else.invalid/')), /DESTINATION_DENIED/);
+    } else {
+      await assert.rejects(net.request(url), /SITE_DENIED: 403/);
+    }
+    assert.ok(net.signal.aborted);
+    for (const request of [pending, net.request(url)]) {
+      await assert.rejects(request, (error: unknown) => error === net.signal.reason);
+    }
+    assert.equal(calls, reason === 'site' ? 2 : 1);
+  }
 });

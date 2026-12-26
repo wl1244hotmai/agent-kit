@@ -1,4 +1,4 @@
-import { chromium, type Page } from 'playwright';
+import { chromium, errors, type Page, type Route } from 'playwright';
 import type { Step } from '../adapters/index.js';
 import type { Network } from '../runtime/network.js';
 import { AccessError, type Input } from '../runtime/policy.js';
@@ -17,11 +17,14 @@ async function interact(page: Page, input: Input, step: Step) {
   if (step.op !== input.action) throw new AccessError('ACTION_DENIED');
   const selector = step.selector ?? controls[step.op];
   // Only use CSS in the DOM, never interpret a caller string as a Playwright expression.
-  const element = await page.evaluateHandle(({ selector, next }) => {
+  const element = await page.waitForFunction(({ selector, next }) => {
     const match = document.querySelector(selector);
     return match ?? (next ? Array.from(document.querySelectorAll('a,button'))
       .find(e => /^(next( page)?|下一页|下页|›|»|→)\s*[›»→]?$/i.test(e.textContent?.trim() ?? '')) : null);
-  }, { selector, next: step.op === 'next' && !step.selector });
+  }, { selector, next: step.op === 'next' && !step.selector }, { timeout: 2500 }).catch(error => {
+    if (error instanceof errors.TimeoutError) throw new AccessError('CONTROL_NOT_FOUND');
+    throw error;
+  });
   const control = element.asElement();
   if (!control) throw new AccessError('CONTROL_NOT_FOUND');
   const before = await page.evaluate(() => [location.href, document.body.innerText.slice(0, 12000)]);
@@ -44,7 +47,6 @@ async function interact(page: Page, input: Input, step: Step) {
 
 export async function browse(url: URL, input: Input, steps: Step[], net: Network) {
   net.check(url);
-  if (steps.length > 8) throw new AccessError('STEP_LIMIT');
   const browser = await chromium.launch({
     executablePath: process.env.COOKIE_CHROMIUM_PATH,
     chromiumSandbox: true,
@@ -63,7 +65,9 @@ export async function browse(url: URL, input: Input, steps: Step[], net: Network
     await context.routeWebSocket('**/*', socket => socket.close());
     const page = await context.newPage();
     context.on('page', popup => { void popup.close().catch(() => {}); });
-    await context.route('**/*', async route => {
+    const pending = new Set<Promise<void>>();
+    let sealed = false;
+    async function serve(route: Route) {
       const req = route.request();
       try {
         if (failure) return await route.abort();
@@ -84,15 +88,40 @@ export async function browse(url: URL, input: Input, steps: Step[], net: Network
         await route.fulfill(response);
       } catch (error) {
         failure ??= error instanceof AccessError ? error : new AccessError('BROWSER_REQUEST_FAILED');
+        net.close();
         await route.abort().catch(() => {});
       }
+    }
+    await context.route('**/*', async route => {
+      if (sealed) return route.abort().catch(() => {});
+      const task = serve(route);
+      pending.add(task);
+      try {
+        await task;
+      } finally {
+        pending.delete(task);
+      }
     });
+    // Let the page consume responses and schedule any dependent requests before
+    // reading its DOM. The shared network deadline also bounds chained requests.
+    async function settle() {
+      do {
+        await Promise.all(pending);
+        if (failure) throw failure;
+        net.signal.throwIfAborted();
+        await page.evaluate(() => new Promise<void>(resolve =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      } while (pending.size);
+      if (failure) throw failure;
+    }
     await page.goto(url.href, { waitUntil: 'domcontentloaded' });
     for (const step of steps) {
-      if (failure) throw failure;
+      await settle();
       await interact(page, input, step);
     }
     await page.waitForFunction(() => document.body?.innerText.trim().length > 0);
+    await settle();
+    sealed = true;
     const final = new URL(page.url());
     net.check(final);
     const html = await page.content();

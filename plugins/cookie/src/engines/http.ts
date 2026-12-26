@@ -31,7 +31,9 @@ const publicLookup: LookupFunction = (hostname, options, callback) => {
 type Response = { status: number; headers: Record<string, string>; body: Buffer };
 
 /** Anonymous GET only. The caller authorizes each hop, including any redirects. */
-export async function fetchOnce(url: URL, signal: AbortSignal): Promise<Response> {
+export async function fetchOnce(
+  url: URL, signal: AbortSignal, charge?: (bytes: number) => void,
+): Promise<Response> {
   const target = new URL(url.href);
   const host = target.hostname.replace(/^\[|\]$/g, '');
   // Node skips lookup for IP literals, including URL-normalized decimal IPv4.
@@ -67,6 +69,13 @@ export async function fetchOnce(url: URL, signal: AbortSignal): Promise<Response
       }
       if (Number(res.headers['content-length']) > MAX_BYTES) return tooLarge();
       res.on('data', (chunk: Buffer) => {
+        try {
+          charge?.(chunk.length);
+        } catch (error) {
+          reject(error);
+          res.destroy();
+          return;
+        }
         size += chunk.length;
         if (size > MAX_BYTES) return tooLarge();
         chunks.push(chunk);
