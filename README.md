@@ -1,6 +1,6 @@
 # agent-kit
 
-一个用于开发本地 AI Agent 工具的 npm workspace。每个项目有独立的说明和测试。首个项目 [cookie](plugins/cookie/) 为 Devin Local 提供匿名网页访问。
+一个用于开发本地 AI Agent 工具的 npm workspace。每个项目有独立的说明和测试。首个项目 [cookie](plugins/cookie/) 为 Devin Local 和 Codex 提供匿名网页访问及可选的本机临时登录。
 
 | 目录 | 放什么 |
 | --- | --- |
@@ -16,13 +16,15 @@
 
 ```sh
 npm ci --ignore-scripts
-npx playwright install --only-shell chromium
+npx playwright install chromium
 npm test
 ```
 
-`npm test` 先编译插件，再运行测试，包括无头 Chromium 和 MCP stdio 集成测试。测试不使用真实账号或公网网站。Linux 如缺少浏览器系统依赖，可以改用 `npx playwright install --with-deps --only-shell chromium`。已有兼容的 Chromium 时可以设置 `COOKIE_CHROMIUM_PATH` 为可执行文件的绝对路径。
+`npm test` 先编译插件，再运行测试，包括无头 Chromium 和 MCP stdio 集成测试。测试不使用真实账号或公网网站。Linux 如缺少浏览器系统依赖，可以改用 `npx playwright install --with-deps chromium`。已有兼容的 Chromium 时可以设置 `COOKIE_CHROMIUM_PATH` 为可执行文件的绝对路径。
 
 ## 安装首个插件
+
+Codex 用户可按[本地 MCP 注册指南](docs/codex.md)操作。临时登录默认关闭，需在本机配置 HTTPS 登录地址并在专用浏览器内确认。
 
 在要运行 Devin Desktop 的电脑上完成上述构建。使用已登录的 Devin CLI 执行以下命令，并保留本地目录。
 

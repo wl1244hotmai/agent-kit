@@ -2,9 +2,9 @@ import { fetchOnce } from '../engines/http.js';
 import { AccessError, type policy } from './policy.js';
 
 export type Network = ReturnType<typeof network>;
-export function network(origin: string, grant: ReturnType<typeof policy>, get = fetchOnce) {
+export function network(origin: string, grant: ReturnType<typeof policy>, get = fetchOnce, session?: AbortSignal) {
   const controller = new AbortController();
-  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000), ...(session ? [session] : [])]);
   let remaining = 40;
   let bytesLeft = 8 * 1024 * 1024;
 

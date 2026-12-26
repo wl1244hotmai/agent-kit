@@ -26,7 +26,24 @@ export function policy(env: NodeJS.ProcessEnv = process.env) {
   for (const origin of origins ?? []) {
     if (new URL(origin).origin !== origin) throw new Error('Expected exact origins');
   }
+  const entries = new Map<string, string>();
+  for (const entry of split(env.COOKIE_LOGIN_URLS ?? '')) {
+    const url = URL.parse(entry);
+    if (!url || url.protocol !== 'https:' || url.port || url.username || url.password
+        || entry.includes('?') || entry.includes('#') || url.href.length > 4096
+        || !/^[a-z0-9.-]+$/.test(url.hostname) || entries.has(url.origin)) {
+      throw new Error('Expected one HTTPS login URL per origin, without credentials, query or fragment');
+    }
+    entries.set(url.origin, url.href);
+  }
   return {
+    authorizeSession(url: URL, opening = false) {
+      this.check(url);
+      const entry = entries.get(url.origin);
+      if (!entry) throw new AccessError('LOGIN_UNAVAILABLE');
+      this.require('browser');
+      if (opening && url.href !== entry) throw new AccessError('LOGIN_URL_DENIED');
+    },
     require(cap: Capability) {
       if (!allowed.includes(cap)) throw new AccessError('CAPABILITY_DENIED: ' + cap);
     },
@@ -45,7 +62,6 @@ function split(value: string) {
 }
 
 export function checkInput(input: Input) {
-  if (input.auth !== 'anonymous') throw new AccessError('LOGIN_UNAVAILABLE');
   if ((input.action === 'search') !== !!input.query) throw new AccessError('INVALID_QUERY');
   if (input.action === 'extract' && !input.fields) throw new AccessError('FIELDS_REQUIRED');
   if (input.selector && input.action !== 'next' && input.action !== 'search') {
