@@ -43,11 +43,11 @@ export function sessions(open: (url: URL, signal: AbortSignal) => Promise<LoginW
   const entries = new Map<string, Session>();
   let closed = false;
 
-  async function retire(entry: Session) {
+  async function retire(entry: Session, reason = 'SESSION_CLOSED') {
     if (entries.get(entry.origin) !== entry) return;
     entries.delete(entry.origin);
     clearTimeout(entry.timer);
-    entry.controller.abort(new AccessError('SESSION_CLOSED'));
+    entry.controller.abort(new AccessError(reason));
     const window = entry.window;
     entry.window = undefined;
     await window?.close().catch(() => {});
@@ -70,7 +70,8 @@ export function sessions(open: (url: URL, signal: AbortSignal) => Promise<LoginW
     return entry;
   }
 
-  async function login(url: URL): Promise<{ state: 'pending' | 'ready' }> {
+  async function login(url: URL, caller?: AbortSignal): Promise<{ state: 'pending' | 'ready' }> {
+    if (caller?.aborted) throw new AccessError('REQUEST_CANCELLED');
     if (closed) throw new AccessError('SESSION_CLOSED');
     const origin = originOf(url);
     const existing = current(origin);
@@ -79,6 +80,10 @@ export function sessions(open: (url: URL, signal: AbortSignal) => Promise<LoginW
     entries.set(origin, entry);
     arm(entry, pendingMs);
     const end = () => void retire(entry);
+    // Only the call creating the window owns its launch. Once login returns,
+    // the local session has its own lifetime, independent of the caller.
+    const cancel = () => void retire(entry, 'REQUEST_CANCELLED');
+    caller?.addEventListener('abort', cancel, { once: true });
     try {
       const opening = open(new URL(url.href), entry.controller.signal).then(window => {
         window.closed.then(end, end);
@@ -96,6 +101,8 @@ export function sessions(open: (url: URL, signal: AbortSignal) => Promise<LoginW
       entry.controller.signal.throwIfAborted();
       await retire(entry);
       throw error instanceof AccessError ? error : new AccessError('LOGIN_UNAVAILABLE');
+    } finally {
+      caller?.removeEventListener('abort', cancel);
     }
     entry.controller.signal.throwIfAborted();
     return { state: entry.state };
@@ -144,7 +151,7 @@ export function sessions(open: (url: URL, signal: AbortSignal) => Promise<LoginW
     },
     async close() {
       closed = true;
-      await Promise.all(Array.from(entries.values(), retire));
+      await Promise.all(Array.from(entries.values(), entry => retire(entry)));
     },
   };
 }

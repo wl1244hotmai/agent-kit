@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import test from 'node:test';
 import { AccessError } from '../src/runtime/policy.js';
 import { sessions, type LoginWindow } from '../src/runtime/sessions.js';
@@ -83,6 +84,68 @@ test('logout invalidates a slow opener and its later events cannot supersede a n
   assert.equal(second.closes(), 0);
   await api.close();
   assert.equal(second.closes(), 1);
+});
+
+test('a pre-cancelled login never opens a window or exposes the cancellation reason', async () => {
+  const api = sessions(async () => assert.fail('unexpected login launch'));
+  const cancelled = AbortSignal.abort(new AccessError('sensitive reason'));
+  await assert.rejects(api.login(url, cancelled), { message: 'REQUEST_CANCELLED' });
+  assert.equal(api.status(url).state, 'none');
+  await api.close();
+});
+
+test('cancelling launch aborts only its own opener and disposes any late window', async () => {
+  const opening = deferred<LoginWindow>();
+  const cancelled = fakeWindow();
+  const replacement = fakeWindow();
+  const controller = new AbortController();
+  const launches: AbortSignal[] = [];
+  const api = sessions((_url, signal) => {
+    launches.push(signal);
+    return launches.length === 1 ? opening.promise : Promise.resolve(replacement.window);
+  });
+  const pending = api.login(url, controller.signal);
+  controller.abort('sensitive reason');
+  assert.equal(launches[0]?.aborted, true);
+  assert.equal(api.status(url).state, 'none');
+  await assert.rejects(pending, { message: 'REQUEST_CANCELLED' });
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  await api.login(url);
+  opening.resolve(cancelled.window);
+  await opening.promise;
+  assert.equal(cancelled.closes(), 1);
+  cancelled.ready.resolve();
+  cancelled.closed.resolve();
+  await cancelled.window.closed;
+  assert.equal(api.status(url).state, 'pending');
+  assert.equal(launches[1]?.aborted, false);
+  assert.equal(replacement.closes(), 0);
+  await api.close();
+});
+
+test('duplicate and completed login calls cannot cancel a pending or ready session', async () => {
+  const opening = deferred<LoginWindow>();
+  const tab = fakeWindow();
+  const api = sessions(() => opening.promise);
+  const creator = new AbortController();
+  const pending = api.login(url, creator.signal);
+  const duplicate = new AbortController();
+  const joined = api.login(url, duplicate.signal);
+  duplicate.abort();
+  assert.deepEqual(await joined, { state: 'pending' });
+  opening.resolve(tab.window);
+  assert.deepEqual(await pending, { state: 'pending' });
+  assert.equal(getEventListeners(creator.signal, 'abort').length, 0);
+  creator.abort();
+  assert.equal(api.status(url).state, 'pending');
+  tab.ready.resolve();
+  await tab.window.ready;
+  const reuse = new AbortController();
+  assert.deepEqual(await api.login(url, reuse.signal), { state: 'ready' });
+  reuse.abort();
+  assert.deepEqual(await api.transport(url)(page, signal), ok);
+  assert.equal(tab.closes(), 0);
+  await api.close();
 });
 
 test('pending expiry includes slow launch and does not leave a late window open', async t => {

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { runtime } from '../src/runtime/access.js';
-import { policy } from '../src/runtime/policy.js';
+import { AccessError, policy } from '../src/runtime/policy.js';
 
 const url = 'https://books.example/';
 function html(markup: string) {
@@ -33,6 +33,29 @@ test('a browser adapter can use a declarative workflow to wait for dynamic updat
   const result = await api.access({ url, action: 'next' });
   assert.equal(result.strategy, 'adapter');
   assert.equal(result.text, 'Done');
+});
+
+test('cancelling an active browser workflow interrupts the request before the next click', async () => {
+  const caller = new AbortController();
+  const seen: string[] = [];
+  let interrupted = false;
+  const api = runtime(policy({}), new Map([['https://books.example', { next: { engine: 'browser',
+    steps: [{ op: 'wait', selector: '#go' }, { op: 'next', selector: '#go' }] } }]]),
+    async (dest, signal) => {
+      seen.push(dest.pathname);
+      if (dest.pathname === '/') return html('<a id="go" href="/more">Next</a><script src="/init.js"></script>');
+      if (dest.pathname === '/init.js') {
+        // Cancel during a render-blocking request. Its late response must not resume the workflow.
+        caller.abort('private cancellation reason');
+        interrupted = signal.aborted;
+        return { status: 200, headers: { 'content-type': 'text/javascript' }, body: Buffer.alloc(0) };
+      }
+      return html('<h1>More</h1>');
+    });
+  await assert.rejects(api.access({ url, action: 'next' }, caller.signal),
+    (error: unknown) => error instanceof AccessError && error.message === 'REQUEST_CANCELLED');
+  assert.equal(interrupted, true);
+  assert.deepEqual(seen, ['/', '/init.js']);
 });
 
 test('render empty script shells only with browser capability', async () => {
