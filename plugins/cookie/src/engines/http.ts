@@ -2,6 +2,7 @@ import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
+import type { BrowserContext } from 'playwright';
 import ipaddr from 'ipaddr.js';
 import { AccessError } from '../runtime/policy.js';
 
@@ -30,9 +31,31 @@ const publicLookup: LookupFunction = (hostname, options, callback) => {
 
 type Response = { status: number; headers: Record<string, string>; body: Buffer };
 
-/** Anonymous GET only. The caller authorizes each hop, including any redirects. */
-export async function fetchOnce(
-  url: URL, signal: AbortSignal, charge?: (bytes: number) => void,
+// The anonymous transport never consults a browser.
+export const fetchOnce = (url: URL, signal: AbortSignal, charge?: (bytes: number) => void) =>
+  singleHop(url, signal, charge);
+
+// Only the ephemeral context opened by this plugin supplies state. Chromium applies
+// host/path/expiry matching on every GET, including each separately authorized hop.
+export function sessionGet(origin: string, context: BrowserContext): typeof fetchOnce {
+  return async (url, signal, charge) => {
+    const target = new URL(url.href);
+    if (target.origin !== origin || target.protocol !== 'https:') throw new AccessError('DESTINATION_DENIED');
+    const matching = (await context.cookies(target.href)).filter(cookie => !cookie.partitionKey);
+    if (!matching.length) throw new AccessError('LOGIN_REQUIRED');
+    const cookie = matching.map(c => c.name + '=' + c.value).join('; ');
+    const result = await singleHop(target, signal, charge, cookie);
+    // Reject direct echoes before any page content goes to a renderer or MCP.
+    if (matching.some(c => c.value && (result.body.includes(c.name + '=' + c.value)
+      || (c.value.length >= 8 && (result.body.includes(c.value) || result.headers.location?.includes(c.value)))))) {
+      throw new AccessError('SENSITIVE_RESPONSE');
+    }
+    return result;
+  };
+}
+
+async function singleHop(
+  url: URL, signal: AbortSignal, charge?: (bytes: number) => void, cookie?: string,
 ): Promise<Response> {
   const target = new URL(url.href);
   const host = target.hostname.replace(/^\[|\]$/g, '');
@@ -90,7 +113,7 @@ export async function fetchOnce(
         agent: false,
         lookup: publicLookup,
         signal,
-        headers: { 'accept-encoding': 'identity' },
+        headers: { 'accept-encoding': 'identity', ...(cookie ? { cookie } : {}) },
       }, receive);
       request.on('error', fail);
       request.maxHeadersCount = 0; // Retain CSP after many small fields. Byte limit still applies.
