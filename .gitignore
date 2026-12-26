@@ -1,0 +1,43 @@
+# Dependencies and generated output
+node_modules/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+.npm/
+*.log
+
+# Machine-local config, secrets and signing keys
+.env
+.env.*
+!.env.example
+*.local.json
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets.json
+
+# Browser state, downloads, recordings and test artifacts
+.auth/
+playwright/.auth/
+.playwright/
+browser-profile/
+user-data-dir/
+cookies.txt
+cookies.json
+Cookies
+Cookies-journal
+storageState*.json
+storage-state*.json
+downloads/
+traces/
+playwright-report/
+test-results/
+
+# Editor and OS metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

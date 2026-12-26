@@ -1,0 +1,76 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { runtime } from '../src/runtime/access.js';
+import { policy } from '../src/runtime/policy.js';
+
+const url = 'https://books.example/';
+function html(markup: string) {
+  return { body: Buffer.from(markup), status: 200, headers: { 'content-type': 'text/html' } };
+}
+
+test('headless search and pagination use the same controlled transport', async () => {
+  const seen: string[] = [];
+  const api = runtime(policy({}), undefined, async dest => {
+    seen.push(dest.href);
+    switch (dest.pathname) {
+      case '/': return html('<form action="/results"><input type="search" name="q"></form>');
+      case '/results': return html('<h1>First</h1><a rel="next" href="/more">Next</a>');
+      default: return html('<h1>Second</h1>');
+    }
+  });
+  const first = await api.access({ action: 'search', query: 'agent kit', url, fields: { name: 'h1' } });
+  assert.equal(first.url, url + 'results?q=agent+kit');
+  assert.deepEqual(first.fields.name, ['First']);
+  const second = await api.access({ url: first.url, action: 'next' });
+  assert.equal(second.text, 'Second');
+  assert.deepEqual(seen, [url, first.url, first.url, url + 'more']);
+});
+
+test('a browser adapter can use a declarative workflow to wait for dynamic updates', async () => {
+  const api = runtime(policy({}), new Map([['https://books.example', { next: { engine: 'browser',
+    steps: [{ op: 'next', selector: '#go' }, { op: 'wait', selector: 'h1' }] } }]]),
+    async () => html(`<button id="go" onclick="document.body.innerHTML='<h1>Done</h1>'">More</button>`));
+  const result = await api.access({ url, action: 'next' });
+  assert.equal(result.strategy, 'adapter');
+  assert.equal(result.text, 'Done');
+});
+
+test('render empty script shells only with browser capability', async () => {
+  const get = async () => html('<body><script>document.body.innerText = "Rendered"</script></body>');
+  const api = runtime(policy({}), undefined, get);
+  assert.equal((await api.access({ url, action: 'read' })).text, 'Rendered');
+  await assert.rejects(runtime(policy({ COOKIE_CAPABILITIES: 'read,http' }), undefined, get)
+    .access({ url, action: 'read' }), /CAPABILITY_DENIED/);
+});
+
+test('POST and off-origin navigations stop before the second request', async () => {
+  for (const [markup, expected] of [
+    ['<form method="post"><input name="q"></form>', /METHOD_DENIED/],
+    ['<form action="https://other.example/"><input name="q"></form>', /DESTINATION_DENIED/],
+  ] as const) {
+    let calls = 0;
+    const api = runtime(policy({}), undefined, async () => { calls++; return html(markup); });
+    await assert.rejects(api.access({ url, action: 'search', query: 'one' }), expected);
+    assert.equal(calls, 1);
+  }
+});
+
+test('a missing explicit selector never triggers a different pagination control', async () => {
+  let calls = 0;
+  const api = runtime(policy({}), undefined, async () => {
+    calls++;
+    return html('<a href="/more">Next</a>');
+  });
+  await assert.rejects(api.access({ url, action: 'next', selector: '#missing' }), /CONTROL_NOT_FOUND/);
+  assert.equal(calls, 1);
+});
+
+test('a browser redirect cannot send Chromium beyond the authorized origin', async () => {
+  let calls = 0;
+  const api = runtime(policy({}), undefined, async () => {
+    calls++;
+    return { status: 302, headers: { location: 'https://other.example' }, body: Buffer.alloc(0) };
+  });
+  await assert.rejects(api.access({ url, action: 'next' }), /BROWSER_REDIRECT_DENIED/);
+  assert.equal(calls, 1);
+});

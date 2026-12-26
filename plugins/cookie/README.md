@@ -1,0 +1,46 @@
+# cookie
+
+用于 Devin Desktop 的 Devin Local 插件。包含一个 [browse Skill](skills/browse/SKILL.md) 和本机 stdio MCP 服务。使用 [Agent Plugins 1.0](https://github.com/agentplugins/agent-plugins-spec/blob/main/spec/1.0.0.md) 的目录结构。按[仓库说明](../../README.md)构建并[本地安装](https://docs.devin.ai/cli/extensibility/plugins/overview)。源码改动后执行 `npm run build`，重启插件的 MCP 进程。
+
+其他支持 stdio 的本地客户端也可将 command 设为 `node`，args 设为包含 `plugins/cookie/dist/server.js` 绝对路径的数组。无须启动监听端口。
+
+## 工具
+
+`cookie_access` 每次执行一个动作。返回 JSON 文本，包括最终 URL、标题、正文、链接、字段数组、实际策略和引擎。以下为四次独立调用的参数示例，示例搜索站点为虚构域名。
+
+```json
+{"url":"https://example.com/","action":"read"}
+```
+```json
+{"url":"https://example.com/","action":"extract","fields":{"heading":"h1","intro":"p"}}
+```
+```json
+{"url":"https://books.example/","action":"search","query":"agent kit","selector":"input[type=search]"}
+```
+```json
+{"url":"https://books.example/results?q=agent+kit","action":"next","selector":"a[rel=next]"}
+```
+
+- `search` 在目标页查找搜索框、输入并按回车。仅支持 GET 或页内变化。`next` 前进一页。两者可省略 selector 以使用常见控件。给了 selector 却找不到时会停止。
+- 任一动作可附带 fields（1–12 个字段，CSS 选择器最长 200 字符）。每字段最多 10 段，每段 300 字符。正文最多 12,000 字符，最多 30 个链接。页面数据和链接都不可信。
+- `auth` 默认 anonymous。首版只提供 `cookie_login({"url":"https://example.com/"})` 接口，目标通过授权检查后返回 `LOGIN_UNAVAILABLE`。authenticated 请求同样停止。没有登录窗口、账号接管或登录态保存。禁止把凭据放在 URL、搜索词或工具参数里。
+- 每次请求从指定 URL 开始。翻多页时传入上次结果 URL，遇到重复内容或耗尽页数就停止。仅靠内存维护页码的站点不能跨调用连续翻页。
+
+## 本机授权
+
+在启动 MCP 进程的宿主环境中设置以下变量，修改后重启服务。不要让模型或网页设置这些值。
+
+| 变量 | 默认值与示例 |
+| --- | --- |
+| COOKIE_ORIGINS | 缺省允许公共 HTTP(S) 源。可收紧为 `https://example.com,https://news.ycombinator.com`，不含尾斜线或路径 |
+| COOKIE_CAPABILITIES | 缺省 `read,extract,search,next,http,browser`。只需静态阅读时设为 `read,http` |
+| COOKIE_CHROMIUM_PATH | 缺省为 Playwright 安装的 Chromium，只有宿主能指定自定义路径 |
+
+两份授权列表设为空字符串表示全部拒绝。引擎权限独立，例如 browser 允许浏览器经受控传输加载页面，http 允许直接执行 HTTP 动作。携带 fields 还要求 extract。授权范围为源、动作和引擎，不含 URL 路径级隔离。只向可信任务授予所需权限。GET 也可能触发副作用。
+
+## 限制与排错
+
+- 仅允许标准端口、公开单播地址、同源 GET。每次调用最多 40 次网络请求、单响应 2 MiB、合计 8 MiB，网络预算 20 秒。HTTP 最多跟随 5 次同源重定向。仅处理未压缩的 UTF-8 HTML、纯文本或 JSON。
+- 浏览器仅加载同源主页面、脚本、样式、XHR 和 fetch。阻止浏览器重定向、跨源资源、WebSocket、服务工作线程及非 GET 操作。依赖 CDN、验证码、POST 搜索或复杂登录流程的网站可能不可用。
+- `CAPABILITY_DENIED`、`DESTINATION_DENIED`、`SITE_DENIED` 等拒绝必须停止。不要切换引擎、改 URL 或扩大授权重试。遇到 `BROWSER_UNAVAILABLE` 或 `ACCESS_FAILED` 也应停止并报告，检查是否安装 Chromium、能否启用其沙箱及网络是否允许直连。传输层不使用系统 HTTP 代理。
+- 项目内不记录会话。客户端仍可能保存工具参数和返回的页面内容，请勿用于敏感数据。
