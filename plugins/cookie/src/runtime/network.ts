@@ -2,9 +2,15 @@ import { fetchOnce } from '../engines/http.js';
 import { AccessError, type policy } from './policy.js';
 
 export type Network = ReturnType<typeof network>;
-export function network(origin: string, grant: ReturnType<typeof policy>, get = fetchOnce, session?: AbortSignal) {
+export function network(origin: string, grant: ReturnType<typeof policy>, get = fetchOnce,
+  session?: AbortSignal, caller?: AbortSignal) {
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000), ...(session ? [session] : [])]);
+  // Cancelling one tool must never abort the shared login session or expose the client's reason.
+  const cancel = () => controller.abort(new AccessError('REQUEST_CANCELLED'));
+  if (caller?.aborted) cancel();
+  else caller?.addEventListener('abort', cancel, { once: true });
+
   let remaining = 40;
   let bytesLeft = 8 * 1024 * 1024;
 
@@ -45,7 +51,12 @@ export function network(origin: string, grant: ReturnType<typeof policy>, get = 
       stop(error);
     }
   }
-  return { request, signal, check, close: () => controller.abort() };
+  function close() {
+    caller?.removeEventListener('abort', cancel);
+    controller.abort();
+  }
+
+  return { request, signal, check, close };
 }
 
 export async function document(url: URL, net: Network) {

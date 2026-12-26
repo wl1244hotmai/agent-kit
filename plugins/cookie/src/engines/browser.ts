@@ -8,7 +8,8 @@ const controls = {
   next: 'a[rel~="next"],button[rel~="next"],[aria-label="Next" i],a.next,button.next',
 };
 
-async function interact(page: Page, input: Input, step: Step) {
+async function interact(page: Page, input: Input, step: Step, signal: AbortSignal) {
+  signal.throwIfAborted();
   if (step.op === 'wait') {
     if (!step.selector) throw new AccessError('MISSING_SELECTOR');
     await page.locator('css=' + step.selector).first().waitFor();
@@ -32,12 +33,15 @@ async function interact(page: Page, input: Input, step: Step) {
     if (!await control.evaluate(e => e.matches('input[type="search"],input[type="text"],input:not([type])'))) {
       throw new AccessError('INVALID_SEARCH_INPUT');
     }
+    signal.throwIfAborted();
     await control.fill(input.query!);
+    signal.throwIfAborted();
     await control.press('Enter');
   } else {
     if (!await control.evaluate(e => e.matches('a[href],button,[role="button"]'))) {
       throw new AccessError('INVALID_NEXT_CONTROL');
     }
+    signal.throwIfAborted();
     await control.click();
   }
   await page.waitForFunction(([url, text]) => document.readyState !== 'loading' &&
@@ -54,7 +58,10 @@ export async function browse(url: URL, input: Input, steps: Step[], net: Network
     // No direct browser egress. Every permitted network response is fulfilled below.
     proxy: { server: 'http://127.0.0.1:0', bypass: '<-loopback>' },
     args: ['--host-resolver-rules=MAP * ~NOTFOUND', '--disable-quic', '--dns-prefetch-disable', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
-  }).catch(() => { throw new AccessError('BROWSER_UNAVAILABLE'); });
+  }).catch(() => {
+    net.signal.throwIfAborted();
+    throw new AccessError('BROWSER_UNAVAILABLE');
+  });
   const stop = () => { void browser.close().catch(() => {}); };
   net.signal.addEventListener('abort', stop, { once: true });
   let failure: Error | undefined;
@@ -114,10 +121,11 @@ export async function browse(url: URL, input: Input, steps: Step[], net: Network
       } while (pending.size);
       if (failure) throw failure;
     }
+    net.signal.throwIfAborted();
     await page.goto(url.href, { waitUntil: 'domcontentloaded' });
     for (const step of steps) {
       await settle();
-      await interact(page, input, step);
+      await interact(page, input, step, net.signal);
     }
     await page.waitForFunction(() => document.body?.innerText.trim().length > 0);
     await settle();
@@ -129,6 +137,7 @@ export async function browse(url: URL, input: Input, steps: Step[], net: Network
     if (html.length > 2 * 1024 * 1024) throw new AccessError('DOM_LIMIT');
     return { url: final, html };
   } catch (error) {
+    if (net.signal.reason instanceof AccessError) throw net.signal.reason;
     throw failure ?? (error instanceof AccessError ? error : new AccessError('BROWSER_ACTION_FAILED'));
   } finally {
     net.signal.removeEventListener('abort', stop);
