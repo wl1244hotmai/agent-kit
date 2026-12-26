@@ -79,3 +79,26 @@ test('the shipped site adapter does not impose a browser on other actions', asyn
   assert.equal(result.strategy, 'generic');
   assert.equal(result.engine, 'http');
 });
+
+test('explicit selectors cannot be ignored by an adapter, even for an HTTP plan', async () => {
+  let calls = 0;
+  const get = async () => { calls++; return ok(); };
+  const hn = runtime(policy({}), undefined, get);
+  await assert.rejects(hn.access({
+    url: 'https://news.ycombinator.com/', action: 'next', selector: '#other',
+  }), /SELECTOR_CONFLICT/);
+  const api = runtime(policy({}), new Map([[url, { next: { engine: 'http', url: '/page2' } }]]), get);
+  await assert.rejects(api.access({ url, action: 'next', selector: '#page' }), /SELECTOR_CONFLICT/);
+  assert.equal(calls, 0);
+});
+
+test('invalid workflows fail before the first request', async () => {
+  let calls = 0;
+  for (const steps of [[], [{ op: 'search' }], [{ op: 'next' }, { op: 'next' }],
+    [{ op: 'next' }, { op: 'wait' }]] as const) {
+    const registry: Adapters = new Map([[url, { next: { engine: 'browser', steps: [...steps] } }]]);
+    const api = runtime(policy({}), registry, async () => { calls++; return ok(); });
+    await assert.rejects(api.access({ url, action: 'next' }), /ACTION_DENIED|MISSING_SELECTOR/);
+  }
+  assert.equal(calls, 0);
+});

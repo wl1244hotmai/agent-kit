@@ -74,3 +74,45 @@ test('a browser redirect cannot send Chromium beyond the authorized origin', asy
   await assert.rejects(api.access({ url, action: 'next' }), /BROWSER_REDIRECT_DENIED/);
   assert.equal(calls, 1);
 });
+
+test('a late denial of a pending request prevents a successful page result', async () => {
+  const api = runtime(policy({}), new Map([['https://books.example', { read: { engine: 'browser' } }]]),
+    async dest => {
+      if (dest.pathname === '/') return html('<p>Visible</p><script>fetch("/data")</script>');
+      await new Promise(resolve => setTimeout(resolve, 250));
+      return { ...html(''), status: 403 };
+    });
+  await assert.rejects(api.access({ url, action: 'read' }), /SITE_DENIED/);
+});
+
+test('search waits for pending results and releases its network scope', async () => {
+  let scope: AbortSignal | undefined;
+  const api = runtime(policy({}), undefined, async (dest, signal) => {
+    scope = signal;
+    if (dest.pathname === '/') return html(`
+      <form><input name="q"></form><p>Ready</p>
+      <script>
+        document.querySelector('form').onsubmit = async event => {
+          event.preventDefault();
+          const p = document.querySelector('p');
+          p.textContent = 'Loading';
+          p.textContent = await (await fetch('/data')).text();
+        }
+      </script>`);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    return html('Found');
+  });
+  const result = await api.access({ url, action: 'search', query: 'book' });
+  assert.equal(result.text, 'Found');
+  assert.equal(scope?.aborted, true);
+});
+
+test('search waits for a control inserted after initial rendering', async () => {
+  const api = runtime(policy({}), undefined, async dest => dest.pathname === '/'
+    ? html(`<form action="/result"></form><script>
+        setTimeout(() => document.querySelector('form').innerHTML = '<input name="q">', 300)
+      </script>`)
+    : html('<p>Matched</p>'));
+  const result = await api.access({ url, action: 'search', query: 'book' });
+  assert.equal(result.text, 'Matched');
+});
