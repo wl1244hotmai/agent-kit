@@ -46,9 +46,12 @@ export function sessionGet(origin: string, context: BrowserContext): typeof fetc
     const cookie = matching.map(c => c.name + '=' + c.value).join('; ');
     const result = await singleHop(target, signal, charge, cookie);
     // Reject direct echoes before any page content goes to a renderer or MCP.
-    if (matching.some(c => c.value && (result.body.includes(c.name + '=' + c.value)
-      || (c.value.length >= 8 && (result.body.includes(c.value) || result.headers.location?.includes(c.value)))))) {
-      throw new AccessError('SENSITIVE_RESPONSE');
+    for (const { name, value } of matching) {
+      const tokens = [name + '=' + value];
+      if (value.length >= 8) tokens.push(value);
+      if (value && tokens.some(token => result.body.includes(token) || result.headers.location?.includes(token))) {
+        throw new AccessError('SENSITIVE_RESPONSE');
+      }
     }
     return result;
   };

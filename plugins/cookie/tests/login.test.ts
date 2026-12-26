@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import { chromium } from 'playwright';
 import { loginWindow } from '../src/engines/login.js';
 import { runtime } from '../src/runtime/access.js';
+import { sessionGet } from '../src/engines/http.js';
 import { sessions } from '../src/runtime/sessions.js';
 import { policy } from '../src/runtime/policy.js';
 
@@ -43,7 +44,8 @@ test('isolated sign-in requires local approval, separates anonymous reads and cl
   context.on('page', page => {
     void page.route(url, route => route.fulfill({
       contentType: 'text/html',
-      body: `<button onclick="document.cookie='demo=synthetic-test; Path=/; Secure'">Continue</button>`,
+      body: `<a href="/popup" target="_blank">Popup</a>
+        <button onclick="document.cookie='demo=synthetic-test; Path=/; Secure'">Continue</button>`,
     }));
   });
   const account = sessions(target => loginWindow(target, browser));
@@ -54,16 +56,20 @@ test('isolated sign-in requires local approval, separates anonymous reads and cl
   assert.deepEqual(await api.login({ url }), { state: 'pending' });
   const [panel, tab] = context.pages();
   assert.ok(panel && tab);
+  const blocked = context.waitForEvent('requestfailed', {
+    predicate: request => request.url() === origin + '/popup', timeout: 4000,
+  });
+  await tab.locator('a').click({ timeout: 2500 });
+  await blocked;
+  assert.equal(api.status({ url }).state, 'pending');
   await tab.locator('button').click({ timeout: 2500 });
   await tab.close();
   await assert.rejects(api.access(read), /LOGIN_PENDING/);
   await panel.locator('button').click({ timeout: 2500 });
-  await assert.doesNotReject(async () => {
-    for (let i = 0; i < 100 && api.status({ url }).state === 'pending'; i++) {
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    assert.equal(api.status({ url }).state, 'ready');
-  });
+  for (let i = 0; i < 100 && api.status({ url }).state === 'pending'; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(api.status({ url }).state, 'ready');
   let echoed = false;
   let sent = false;
   t.mock.method(https, 'get', (_target: URL, options: https.RequestOptions, cb: (r: Readable) => void) => {
@@ -77,9 +83,39 @@ test('isolated sign-in requires local approval, separates anonymous reads and cl
   assert.equal(sent, false);
   assert.equal((await api.access(read)).text, 'Private');
   assert.equal(sent, true);
+  await context.addCookies([{ name: 's', value: 'ab', url: origin }]);
+  const redirect = t.mock.method(https, 'get', (_: URL, _opts: https.RequestOptions, cb: (r: Readable) => void) => {
+    const response = Object.assign(Readable.from([]),
+      { headers: { location: '/next?s=ab' }, statusCode: 302, complete: true });
+    queueMicrotask(() => cb(response));
+    return new EventEmitter();
+  });
+  await assert.rejects(sessionGet(origin, context)(new URL(read.url), AbortSignal.timeout(1000)), /SENSITIVE_RESPONSE/);
+  redirect.mock.restore();
   echoed = true;
   await assert.rejects(api.access(read), /SENSITIVE_RESPONSE/);
   assert.deepEqual(await api.logout({ url }), { state: 'none' });
   assert.equal(browser.isConnected(), false);
   await assert.rejects(api.access(read), /LOGIN_REQUIRED/);
+});
+
+test('authenticated pagination keeps using the origin session on each browser GET', async () => {
+  const seen: string[] = [];
+  const account = sessions(async () => ({
+    ready: Promise.resolve(), closed: new Promise<void>(() => {}), async close() {},
+    async get(target) {
+      seen.push(target.href);
+      const html = target.pathname === '/account' ? '<a href="/next" rel="next">Next</a>' : '<p>Member</p>';
+      return { status: 200, headers: { 'content-type': 'text/html' }, body: Buffer.from(html) };
+    },
+  }));
+  const api = runtime(policy(config), undefined, async () => assert.fail('unexpected anonymous GET'), account);
+  try {
+    await api.login({ url });
+    const page = await api.access({ ...read, action: 'next' });
+    assert.equal(page.text, 'Member');
+    assert.deepEqual(seen, [read.url, origin + '/next']);
+  } finally {
+    await api.close();
+  }
 });

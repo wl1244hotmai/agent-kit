@@ -59,13 +59,21 @@ export async function loginWindow(url: URL, browser: Browser): Promise<LoginWind
     panel.on('close', () => { void close(); });
     context.on('page', extra => { void extra.close().catch(() => {}); });
     await context.routeWebSocket('**/*', socket => socket.close());
-    await context.route('**/*', route => {
-      const req = route.request();
-      const dest = new URL(req.url());
-      if (dest.origin !== url.origin || dest.username || dest.password ||
-          !['GET', 'POST', 'HEAD'].includes(req.method()) ||
-          req.frame().page() !== tab) return route.abort();
-      return route.continue();
+    await context.route('**/*', async route => {
+      // A popup's initial request can arrive before its frame exists. Reject
+      // any request without an established owner, even during browser shutdown.
+      try {
+        const req = route.request();
+        const dest = new URL(req.url());
+        if (dest.origin === url.origin && !dest.username && !dest.password &&
+            ['GET', 'POST', 'HEAD'].includes(req.method()) && req.frame().page() === tab) {
+          await route.continue();
+          return;
+        }
+      } catch {
+        // Closing a tab can also cancel the route while it is being inspected.
+      }
+      await route.abort().catch(() => {});
     });
     // Browser redirects can skip Playwright routing. Apply Chromium's ordered
     // URL filter to the sign-in tab as well, including redirected destinations.
@@ -89,7 +97,7 @@ export async function loginWindow(url: URL, browser: Browser): Promise<LoginWind
           resolve();
         };
       }));
-      if (!(await context.cookies()).length) throw new AccessError('LOGIN_REQUIRED');
+      if (!(await context.cookies()).some(cookie => !cookie.partitionKey)) throw new AccessError('LOGIN_REQUIRED');
     });
     return { ready, closed, get: sessionGet(url.origin, context), close };
   } catch {
